@@ -135,3 +135,15 @@ def test_rule_oracle_launch_bypasses_cost_guard_through_cycle():
     # Trigger and launch wired both ways: no node has zero incoming edges, yet the launch is still reachable.
     errors = cw.check_files([bad("launch_cycle_bypasses_cost_guard.json")], ENV_EXAMPLE)
     assert rules_of(errors) == {"oracle-launch-without-cost-guard"}
+
+
+def test_rule_oracle_launch_multiple_triggers():
+    # A second trigger is a second execution that writes staticData from its own snapshot (R14).
+    errors = cw.check_files([bad("launch_with_two_triggers.json")], ENV_EXAMPLE)
+    assert rules_of(errors) == {"oracle-launch-multiple-triggers"}
+
+
+def test_rule_static_data_in_export():
+    # Importing a file with staticData replaces the claim state on the VM (checked on n8n 1.123.87, iterations/r2/EVIDENCE.md).
+    errors = cw.check_files([bad("static_data_in_export.json")], ENV_EXAMPLE)
+    assert rules_of(errors) == {"static-data-in-export"}

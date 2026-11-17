@@ -20,6 +20,11 @@ Rule ids (stable; tests and the verifier refer to them):
   oracle-launch-without-cost-guard
                                an Oracle instance launch can be reached from an entry node without
                                passing the cost-guard node
+  oracle-launch-multiple-triggers
+                               a workflow that launches Oracle instances has more than one trigger node:
+                               a second trigger is a second staticData writer that can overwrite the claim
+  static-data-in-export        the file carries a non-null "staticData": importing it replaces the live
+                               static data (the claim state) on the VM
 """
 import argparse
 import json
@@ -135,6 +140,8 @@ def check_document(name, doc, env_names):
 
     if doc.get("active") is not False:
         err("active-not-false", f"'active' is {doc.get('active', 'missing')!r}, must be false")
+    if doc.get("staticData") is not None:
+        err("static-data-in-export", "remove 'staticData': an import would overwrite the live static data")
 
     nodes = [node for node in doc.get("nodes", []) if isinstance(node, dict)] if isinstance(doc.get("nodes"), list) else []
     names = set()
@@ -199,6 +206,9 @@ def check_document(name, doc, env_names):
             continue
         unguarded.add(current)
         stack.extend(nxt for nxt in edges.get(current, ()) if nxt not in guards)
+    triggers = [node["name"] for node in nodes if str(node.get("type", "")).endswith("Trigger") and isinstance(node.get("name"), str)]
+    if launches and len(triggers) > 1:
+        err("oracle-launch-multiple-triggers", f"Oracle launch workflow has {len(triggers)} triggers: {', '.join(sorted(triggers))}")
     for launch in launches:
         if not guards:
             err("oracle-launch-without-cost-guard", f"Oracle launch '{launch}' and no cost-guard node exists")

@@ -1,133 +1,29 @@
 """The claim-oracle-a1 workflow: signer, cost guard, response handling, waits and counters.
 
-The jsCode of each Code node is taken from workflows/claim-oracle-a1.json and run under node with
-recorded fake-OCID fixtures (tests/fixtures/oracle/). The HTTP helper only answers recorded routes:
-any other request fails the run, so no live call can happen.
+Round-1 tests, ported to the round-2 nodes (Plan, Cost guard, Launch instance, Apply). The jsCode of each Code
+node is taken from workflows/claim-oracle-a1.json and run under node with fake-OCID fixtures, either one node on
+its own (run) or as whole executions against a mock OCI (sim). No live call can happen: the HTTP helper only
+answers recorded routes or the mock. Every changed round-1 expectation is listed in iterations/r2/EVIDENCE.md.
 """
 import base64
 import json
 import re
 import shutil
 import subprocess
-from datetime import datetime, timezone
-from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parent.parent
-FIXTURES = ROOT / "tests" / "fixtures" / "oracle"
-WORKFLOW = json.loads((ROOT / "workflows" / "claim-oracle-a1.json").read_text(encoding="utf-8"))
+from claimer_harness import (
+    CLAIM, COMPARTMENT, HOST, LAUNCH, LIST_BLOCK, LIST_BOOT, LIST_INSTANCES, MINUTE, NEXT_PAGE, NOW, REQUEST, ROOT,
+    a1, all_messages, claim_of, edit, fixture, guard_routes, hunting, messages, node_code, node_parameter, oci_step, page,
+    plan_context, posts, run_node, tick, volume,
+)
 
 pytestmark = pytest.mark.skipif(
     shutil.which("node") is None or shutil.which("openssl") is None,
     reason="needs node and openssl on PATH",
 )
-
-BASE = "https://iaas.oci.test"
-HOST = "iaas.oci.test"
-COMPARTMENT = "ocid1.compartment.oc1..example"
-AD = "EXAMPLE-AD-1"
-NEXT_PAGE = "page-2-example"
-NOW = 1_800_000_000_000  # fixed clock in milliseconds, so waits are exact
-ENV = {
-    "HUNTER_OCI_API_BASE": BASE,
-    "HUNTER_OCI_TENANCY_OCID": "ocid1.tenancy.oc1..example",
-    "HUNTER_OCI_USER_OCID": "ocid1.user.oc1..example",
-    "HUNTER_OCI_KEY_FINGERPRINT": "example-fingerprint",
-    "HUNTER_OCI_COMPARTMENT_OCID": COMPARTMENT,
-    "HUNTER_OCI_AVAILABILITY_DOMAIN": AD,
-    "HUNTER_OCI_SUBNET_OCID": "ocid1.subnet.oc1..example",
-    "HUNTER_OCI_IMAGE_OCID": "ocid1.image.oc1..example",
-    "HUNTER_OCI_SSH_PUBLIC_KEY": "ssh-ed25519 AAAAEXAMPLE vm-hunter-test",
-    "GENERIC_TIMEZONE": "",
-}
-REQUEST = {"shape": "VM.Standard.A1.Flex", "ocpus": 4, "memoryInGBs": 24, "bootVolumeSizeInGBs": 50, "displayName": "vm-hunter-a1"}
-LIST_INSTANCES = f"GET /20160918/instances?compartmentId={COMPARTMENT}"
-LIST_BOOT = f"GET /20160918/bootVolumes?compartmentId={COMPARTMENT}&availabilityDomain={AD}"
-LIST_BLOCK = f"GET /20160918/volumes?compartmentId={COMPARTMENT}"
-LAUNCH = "POST /20160918/instances"
-
-# Runs one Code node body (or a jitter expression) under node. Standard library only; no network.
-RUNNER = r'''
-const fs = require('fs');
-const scenario = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-Date.now = () => scenario.now;
-
-async function main() {
-  if (scenario.expression) {
-    const results = scenario.expression.randoms.map((value) => {
-      const fakeMath = Object.create(Math);
-      fakeMath.random = () => value;
-      return new Function('Math', `return ${scenario.expression.code};`)(fakeMath);
-    });
-    return { result: results };
-  }
-  const requests = [];
-  const helpers = {
-    httpRequest: async (options) => {
-      const target = options.url.slice(scenario.env.HUNTER_OCI_API_BASE.length);
-      requests.push({ method: options.method, target, headers: options.headers ?? {}, body: options.body ?? null });
-      const route = scenario.routes[`${options.method} ${target}`];
-      if (!route) throw new Error(`no recorded route for ${options.method} ${target}`);
-      return { statusCode: route.status, headers: route.headers, body: route.body };
-    },
-  };
-  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-  const body = new AsyncFunction('$input', '$env', '$getWorkflowStaticData', 'require', scenario.code);
-  const first = { json: scenario.input };
-  const result = await body.call({ helpers }, { first: () => first }, scenario.env, () => scenario.staticData, require);
-  return { result, staticData: scenario.staticData, requests };
-}
-
-main().then(
-  (out) => process.stdout.write(JSON.stringify(out)),
-  (error) => { process.stderr.write(String((error && error.stack) || error)); process.exit(1); },
-);
-'''
-
-
-def node_code(name):
-    """The jsCode of one Code node in the workflow."""
-    for node in WORKFLOW["nodes"]:
-        if node["name"] == name:
-            return node["parameters"]["jsCode"]
-    raise KeyError(name)
-
-
-def node_parameter(name, key):
-    for node in WORKFLOW["nodes"]:
-        if node["name"] == name:
-            return node["parameters"][key]
-    raise KeyError(name)
-
-
-def fixture(name):
-    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
-
-
-def page(items, next_page=""):
-    """One list response: the array, plus opc-next-page when another page follows."""
-    return {"status": 200, "headers": {"opc-next-page": next_page} if next_page else {}, "body": items}
-
-
-def a1(ocpus, memory, state="RUNNING", shape="VM.Standard.A1.Flex"):
-    item = dict(fixture("list-instances.json")["body"][0])
-    item.update(shape=shape, lifecycleState=state, shapeConfig={"ocpus": float(ocpus), "memoryInGBs": float(memory)})
-    return item
-
-
-def volume(size, state="AVAILABLE"):
-    item = dict(fixture("list-boot-volumes.json")["body"][0])
-    item.update(sizeInGBs=size, lifecycleState=state)
-    return item
-
-
-def guard_routes(instances=None, boot=None, block=None):
-    return {
-        LIST_INSTANCES: instances or page([]),
-        LIST_BOOT: boot or page([]),
-        LIST_BLOCK: block or page([]),
-    }
+DAY = 24 * 60 * MINUTE
 
 
 def first_json(res):
@@ -153,54 +49,34 @@ def signature_of(authorization):
     return re.search(r'signature="([^"]+)"', authorization).group(1)
 
 
-@pytest.fixture(scope="session")
-def key(tmp_path_factory):
-    """A throwaway RSA key, generated for the tests only."""
-    path = tmp_path_factory.mktemp("throwaway-rsa") / "key.pem"
-    subprocess.run(["openssl", "genrsa", "-out", str(path), "2048"], check=True, capture_output=True)
-    return path
+def guard(run, routes, request=None, claim=None, env=None):
+    """Run the cost guard on its own for a HUNTING claim, as Plan hands it on."""
+    return first_json(run(node_code("Cost guard"), input=plan_context(claim=claim, request=request), routes=routes, env=env))["guard"]
 
 
-@pytest.fixture
-def run(tmp_path, key):
-    def _run(code, *, input=None, static=None, routes=None, env=None, now=NOW):
-        scenario = {
-            "code": code,
-            "env": {**ENV, "HUNTER_OCI_PRIVATE_KEY_PEM": key.read_text(encoding="utf-8"), **(env or {})},
-            "input": input or {},
-            "staticData": static if static is not None else {},
-            "routes": routes or {},
-            "now": now,
-        }
-        return run_node(tmp_path, scenario)
-
-    return _run
-
-
-def run_node(tmp_path, scenario):
-    runner = tmp_path / "runner.cjs"
-    runner.write_text(RUNNER, encoding="utf-8")
-    scenario_file = tmp_path / "scenario.json"
-    scenario_file.write_text(json.dumps(scenario), encoding="utf-8")
-    done = subprocess.run(["node", str(runner), str(scenario_file)], capture_output=True, text=True, timeout=60)
-    assert done.returncode == 0, done.stderr
-    return json.loads(done.stdout)
-
-
-def respond(run, static, name):
-    """Run the response reader on one recorded launch response."""
+def launch_answer(name):
     recorded = fixture(name)
-    return run(node_code("Read response"), input={"statusCode": recorded["status"], "headers": recorded["headers"], "body": recorded["body"]}, static=static)
+    return {"outcome": "status", "status": recorded["status"], "headers": recorded["headers"], "body": recorded["body"]}
 
 
-def respond_raw(run, static, status, headers, body):
-    return run(node_code("Read response"), input={"statusCode": status, "headers": headers, "body": body}, static=static)
+def respond(sim, store, name, at=NOW):
+    """One whole tick whose launch gets the recorded answer `name`."""
+    return sim([oci_step(post=[launch_answer(name)]), tick(at)], store=store)["results"][0]
+
+
+def respond_raw(sim, store, status, headers, body, at=NOW):
+    return sim([oci_step(post=[{"outcome": "status", "status": status, "headers": headers, "body": body}]), tick(at)], store=store)["results"][0]
+
+
+def wait_of(result, at=NOW):
+    return claim_of(result)["cooldownUntil"] - at
 
 
 # ---- signer ---------------------------------------------------------------------------------
 
 def test_launch_signature_matches_openssl(run, tmp_path, key):
-    res = run(node_code("Launch instance"), input={"request": REQUEST}, routes={LAUNCH: fixture("launch-200-instance.json")})
+    context = {**plan_context(), "guard": {"verdict": "clear", "tagged": []}}
+    res = run(node_code("Launch instance"), input=context, routes={LAUNCH: fixture("launch-200-instance.json")})
 
     [sent] = res["requests"]
     headers, body = sent["headers"], sent["body"]
@@ -218,7 +94,7 @@ def test_launch_signature_matches_openssl(run, tmp_path, key):
     ])
     authorization = headers["authorization"]
     assert authorization.startswith(
-        'Signature version="1",keyId="ocid1.tenancy.oc1..example/ocid1.user.oc1..example/example-fingerprint",'
+        'Signature version="1",keyId="ocid1.tenancy.oc1..example/ocid1.user.oc1..example/aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99",'
         'algorithm="rsa-sha256",headers="(request-target) date host x-content-sha256 content-type content-length",signature="'
     )
     assert signature_of(authorization) == openssl_signature(tmp_path, key, signing)
@@ -229,83 +105,74 @@ def test_launch_signature_matches_openssl(run, tmp_path, key):
     assert sent_body["sourceDetails"] == {"sourceType": "image", "imageId": "ocid1.image.oc1..example", "bootVolumeSizeInGBs": 50}
     assert sent_body["createVnicDetails"] == {"subnetId": "ocid1.subnet.oc1..example", "assignPublicIp": True}
     assert sent_body["metadata"] == {"ssh_authorized_keys": "ssh-ed25519 AAAAEXAMPLE vm-hunter-test"}
-    assert first_json(res)["statusCode"] == 200
+    assert sent_body["freeformTags"] == {"vmhunter-claim": CLAIM}
+    assert first_json(res)["launch"]["status"] == 200
 
 
 # ---- cost guard -----------------------------------------------------------------------------
 
 def test_guard_allows_an_empty_tenancy(run):
-    res = run(node_code("Cost guard"), routes=guard_routes())
-    assert first_json(res) == {"kind": "", "title": "", "body": "", "url": "", "request": REQUEST, "knownInstanceIds": []}
-    assert "stopped" not in res["staticData"]
-    assert res["staticData"]["metrics"]["counters"] == {"costGuardChecks": 1}
+    result = guard(run, guard_routes())
+    assert result["verdict"] == "clear"
+    assert result["problems"] == []
 
 
-def test_guard_refuses_ocpus_over_the_limit(run):
-    routes = guard_routes(instances=fixture("list-instances.json"), boot=fixture("list-boot-volumes.json"), block=fixture("list-block-volumes.json"))
-    item = first_json(run(node_code("Cost guard"), routes=routes))
-    assert item["kind"] == "failure" and item["title"] == "Cost guard refused the A1 launch"
+def test_guard_refuses_ocpus_over_the_limit(sim):
+    out = sim([oci_step(instances=fixture("list-instances.json")["body"], bootVolumes=fixture("list-boot-volumes.json")["body"],
+                        blockVolumes=fixture("list-block-volumes.json")["body"]), tick(NOW)], store=hunting())
+    [item] = [m for m in messages(out["results"][0]) if m["kind"] == "failure"]
+    assert item["title"] == "Cost guard refused the A1 launch"
     assert "OCPUs would be 6, the limit is 4" in item["body"]
     assert "Existing: 2 OCPU, 12 GB memory, 97 GB storage." in item["body"]
     assert item["body"].endswith("The claimer has stopped.")
 
 
-def test_guard_refusal_stops_the_claimer_and_counts_it(run):
-    res = run(node_code("Cost guard"), routes=guard_routes(instances=fixture("list-instances.json")))
-    assert first_json(res)["kind"] == "failure"
-    assert res["staticData"]["stopped"] is True
-    assert res["staticData"]["metrics"]["counters"]["costGuardRefusals"] == 1
+def test_guard_refusal_stops_the_claimer_and_counts_it(sim):
+    out = sim([oci_step(instances=fixture("list-instances.json")["body"]), tick(NOW)], store=hunting())
+    claim = claim_of(out["results"][0])
+    assert claim["phase"] == "STOPPED_COST"
+    assert claim["counters"]["costGuardRefusals"] == 1
+    assert not posts(out)
 
 
 def test_guard_counts_only_live_a1_instances(run):
-    instances = page([
-        a1(4, 24, state="TERMINATED"),
-        a1(1, 1, shape="VM.Standard.E2.1.Micro"),
-    ])
-    item = first_json(run(node_code("Cost guard"), routes=guard_routes(instances=instances)))
-    assert item["kind"] == ""
+    instances = page([a1(4, 24, state="TERMINATED"), a1(1, 1, shape="VM.Standard.E2.1.Micro")])
+    assert guard(run, guard_routes(instances=instances))["verdict"] == "clear"
 
 
 def test_guard_counts_a_terminating_instance_that_is_not_yet_terminated(run):
     # Only TERMINATED is excluded from instances; a TERMINATING instance still holds its OCPUs.
-    item = first_json(run(node_code("Cost guard"), routes=guard_routes(instances=page([a1(1, 6, state="TERMINATING")]))))
-    assert item["kind"] == "failure" and "OCPUs would be 5" in item["body"]
+    result = guard(run, guard_routes(instances=page([a1(1, 6, state="TERMINATING")])))
+    assert result["verdict"] == "cost-refused" and "OCPUs would be 5, the limit is 4" in result["problems"]
 
 
 def test_guard_refuses_memory_over_the_limit(run):
-    # Memory is checked on its own. Real A1 instances have at least one OCPU, so this uses a zero-OCPU
-    # instance: the OCPU check then passes and only the memory line is reported.
-    item = first_json(run(node_code("Cost guard"), routes=guard_routes(instances=page([a1(0, 1)]))))
-    assert item["kind"] == "failure"
-    assert "memory would be 25 GB, the limit is 24 GB" in item["body"]
-    assert "OCPUs" not in item["body"]
+    # Memory is checked on its own: a zero-OCPU instance lets the OCPU check pass.
+    result = guard(run, guard_routes(instances=page([a1(0, 1)])))
+    assert result["problems"] == ["memory would be 25 GB, the limit is 24 GB"]
 
 
 def test_guard_storage_limit_is_inclusive_at_200_gb(run):
-    allowed = first_json(run(node_code("Cost guard"), routes=guard_routes(boot=page([volume(100)]), block=page([volume(50)]))))
-    assert allowed["kind"] == ""  # 100 + 50 + 50 requested = 200
+    assert guard(run, guard_routes(boot=page([volume(100)]), block=page([volume(50)])))["verdict"] == "clear"  # 100 + 50 + 50 = 200
 
 
 def test_guard_refuses_storage_over_200_gb(run):
-    item = first_json(run(node_code("Cost guard"), routes=guard_routes(boot=page([volume(100)]), block=page([volume(60)]))))
-    assert item["kind"] == "failure"
-    assert "storage would be 210 GB, the limit is 200 GB" in item["body"]
+    result = guard(run, guard_routes(boot=page([volume(100)]), block=page([volume(60)])))
+    assert result["problems"] == ["storage would be 210 GB, the limit is 200 GB"]
 
 
 def test_guard_ignores_terminated_and_terminating_volumes(run):
-    volumes = page([volume(500, state="TERMINATED")])
-    blocks = page([volume(400, state="TERMINATING")])
-    assert first_json(run(node_code("Cost guard"), routes=guard_routes(boot=volumes, block=blocks)))["kind"] == ""
+    assert guard(run, guard_routes(boot=page([volume(500, state="TERMINATED")]), block=page([volume(400, state="TERMINATING")])))["verdict"] == "clear"
 
 
 def test_guard_counts_every_instance_page(run):
     routes = guard_routes()
     routes[LIST_INSTANCES] = page([a1(1, 6)], next_page=NEXT_PAGE)
     routes[f"{LIST_INSTANCES}&page={NEXT_PAGE}"] = page([a1(2, 12)])
-    res = run(node_code("Cost guard"), routes=routes)
-    item = first_json(res)
-    assert "OCPUs would be 7, the limit is 4" in item["body"]
-    assert "Existing: 3 OCPU, 18 GB memory, 0 GB storage." in item["body"]
+    res = run(node_code("Cost guard"), input=plan_context(), routes=routes)
+    result = first_json(res)["guard"]
+    assert "OCPUs would be 7, the limit is 4" in result["problems"]
+    assert result["used"] == "Existing: 3 OCPU, 18 GB memory, 0 GB storage."
     assert f"/20160918/instances?compartmentId={COMPARTMENT}&page={NEXT_PAGE}" in [r["target"] for r in res["requests"]]
 
 
@@ -313,8 +180,7 @@ def test_guard_counts_every_volume_page(run):
     routes = guard_routes()
     routes[LIST_BOOT] = page([volume(100)], next_page=NEXT_PAGE)
     routes[f"{LIST_BOOT}&page={NEXT_PAGE}"] = page([volume(60)])
-    item = first_json(run(node_code("Cost guard"), routes=routes))
-    assert "storage would be 210 GB" in item["body"]
+    assert guard(run, routes)["problems"] == ["storage would be 210 GB, the limit is 200 GB"]
 
 
 @pytest.mark.parametrize("route, fixture_name, message", [
@@ -322,39 +188,38 @@ def test_guard_counts_every_volume_page(run):
     (LIST_BOOT, "launch-401-not-authenticated.json", "/20160918/bootVolumes returned HTTP 401"),
     (LIST_BLOCK, "launch-404-not-found.json", "/20160918/volumes returned HTTP 404"),
 ])
-def test_guard_refuses_when_any_list_fails(run, route, fixture_name, message):
+def test_guard_refuses_when_any_list_fails(run, sim, route, fixture_name, message):
     routes = guard_routes()
     recorded = fixture(fixture_name)
     routes[route] = {"status": recorded["status"], "headers": recorded["headers"], "body": recorded["body"]}
-    res = run(node_code("Cost guard"), routes=routes)
-    item = first_json(res)
-    assert item["kind"] == "failure"
-    assert f"could not list existing resources: {message}" in item["body"]
-    assert res["staticData"]["stopped"] is True
+    result = guard(run, routes)
+    assert result["verdict"] == "list-failed" and result["listError"]["kind"] == "config"
+    assert result["listError"]["text"] == message
+    out = sim([oci_step(script=[{"match": route, "status": recorded["status"], "body": recorded["body"]}]), tick(NOW)], store=hunting())
+    [item] = [m for m in messages(out["results"][0]) if m["kind"] == "failure"]
+    assert f"Could not list existing resources: {message}" in item["body"]
+    assert claim_of(out["results"][0])["phase"] == "STOPPED_CONFIG"
+    assert not posts(out)
 
 
 @pytest.mark.parametrize("route, response", [
-    (LIST_INSTANCES, None),  # no answer at all, like connect ETIMEDOUT
-    (LIST_BOOT, {"status": 500, "headers": {}, "body": {"code": "InternalError", "message": "Internal error."}}),
-    (LIST_BLOCK, {"status": 429, "headers": {}, "body": {"code": "TooManyRequests", "message": "Too many requests for the user"}}),
+    (LIST_INSTANCES, {"throw": True}),  # no answer at all, like connect ETIMEDOUT
+    (LIST_BOOT, {"status": 500, "body": {"code": "InternalError", "message": "Internal error."}}),
+    (LIST_BLOCK, {"status": 429, "body": {"code": "TooManyRequests", "message": "Too many requests for the user"}}),
 ])
-def test_guard_skips_the_attempt_when_a_list_fails_for_a_passing_reason(run, route, response):
-    routes = guard_routes()
-    if response is None:
-        del routes[route]  # the test helper throws for a route it has no recording of
-    else:
-        routes[route] = response
-    res = run(node_code("Cost guard"), routes=routes)
-    assert res["result"] == []  # no launch and no message
-    assert "stopped" not in res["staticData"]
-    assert res["staticData"]["nextAttemptAt"] - NOW == 60_000
-    counters = res["staticData"]["metrics"]["counters"]
-    assert counters.get("errors", 0) + counters.get("rateLimited", 0) == 1
-    assert counters["costGuardChecks"] == 1
+def test_guard_skips_the_attempt_when_a_list_fails_for_a_passing_reason(sim, route, response):
+    out = sim([oci_step(script=[{"match": route, **response}]), tick(NOW)], store=hunting())
+    result = out["results"][0]
+    assert not posts(out) and not messages(result)
+    claim = claim_of(result)
+    assert claim["phase"] == "HUNTING"
+    assert wait_of(result) == 60_000
+    assert claim["counters"].get("errors", 0) + claim["counters"].get("rateLimited", 0) == 1
+    assert claim["counters"]["costGuardChecks"] == 1
 
 
 def test_guard_list_requests_are_signed_like_openssl(run, tmp_path, key):
-    res = run(node_code("Cost guard"), routes=guard_routes())
+    res = run(node_code("Cost guard"), input=plan_context(), routes=guard_routes())
     get = res["requests"][0]
     assert get["method"] == "GET" and get["target"] == f"/20160918/instances?compartmentId={COMPARTMENT}"
     signing = "\n".join([
@@ -368,42 +233,40 @@ def test_guard_list_requests_are_signed_like_openssl(run, tmp_path, key):
 
 # ---- response handling: one test per row of the provider-oracle table -------------------------
 
-def test_claimed_row_records_the_claim(run):
-    res = respond(run, {}, "launch-200-instance.json")
-    out = first_json(res)
-    assert out["outcome"] == "accepted"
-    assert out["kind"] == ""
-    assert res["staticData"]["pendingInstance"]["id"] == "ocid1.instance.oc1..example"
-    assert res["staticData"]["metrics"]["counters"] == {"attempts": 1, "responsesReceived": 1, "acceptedLaunches": 1}
+def test_claimed_row_records_the_claim(sim):
+    accepted = respond(sim, hunting(), "launch-200-instance.json")
+    claim = claim_of(accepted)
+    assert claim["phase"] == "VERIFYING"
+    assert claim["instanceId"] == "ocid1.instance.oc1..example"
+    assert not messages(accepted)
+    assert claim["counters"] == {"costGuardChecks": 1, "attempts": 1, "responsesReceived": 1, "acceptedLaunches": 1}
 
-    # Verify RUNNING via read-only Cost guard check
-    running_inst = a1(4, 24, state="RUNNING")
-    routes = {LIST_INSTANCES: page([running_inst])}
-    verify = run(node_code("Cost guard"), static=res["staticData"], routes=routes)
-    v_out = first_json(verify)
-    assert v_out["skipLaunch"] is True
-    assert v_out["outcome"] == "claimed"
-    assert v_out["kind"] == "claim"
-    assert v_out["title"] == "A1 VM created: vm-hunter-a1-existing"
-    assert "Instance ocid1.instance.oc1..example" in v_out["body"]
-    assert verify["staticData"]["claimed"]["id"] == "ocid1.instance.oc1..example"
-    assert verify["staticData"]["claimed"]["lifecycleState"] == "RUNNING"
+    # Verified RUNNING through a read-only list: only an instance tagged with this claim counts.
+    running = a1(4, 24, state="RUNNING", tag=CLAIM)
+    out = sim([oci_step(instances=[running]), tick(NOW + 2 * MINUTE)], store=accepted["store"])
+    verify = out["results"][0]
+    assert [r["method"] for r in verify["requests"]] == ["GET"]
+    [item] = messages(verify)
+    assert item["kind"] == "claim"
+    assert item["title"] == "A1 VM created: vm-hunter-a1-existing"
+    assert "Instance ocid1.instance.oc1..example" in item["body"]
+    assert claim_of(verify)["phase"] == "CLAIMED"
 
 
-def test_out_of_capacity_row_waits_and_keeps_trying(run):
-    res = respond(run, {}, "launch-500-out-of-capacity.json")
-    out = first_json(res)
-    assert out == {"outcome": "capacity", "kind": "", "title": "", "body": "", "url": ""}
-    assert "claimed" not in res["staticData"] and "stopped" not in res["staticData"]
-    assert res["staticData"]["metrics"]["counters"] == {"attempts": 1, "responsesReceived": 1, "outOfCapacity": 1}
+def test_out_of_capacity_row_waits_and_keeps_trying(sim):
+    result = respond(sim, hunting(), "launch-500-out-of-capacity.json")
+    assert not messages(result)
+    claim = claim_of(result)
+    assert claim["phase"] == "HUNTING" and claim["seq"] == 1
+    assert claim["counters"] == {"costGuardChecks": 1, "attempts": 1, "responsesReceived": 1, "outOfCapacity": 1}
 
 
-def test_throttled_row_doubles_the_wait(run):
-    res = respond(run, {}, "launch-429-throttled.json")
-    out = first_json(res)
-    assert out["outcome"] == "throttled" and out["kind"] == ""
-    assert res["staticData"]["metrics"]["counters"] == {"attempts": 1, "responsesReceived": 1, "rateLimited": 1}
-    assert res["staticData"]["metrics"]["consecutive429"] == 1
+def test_throttled_row_doubles_the_wait(sim):
+    result = respond(sim, hunting(), "launch-429-throttled.json")
+    assert not messages(result)
+    claim = claim_of(result)
+    assert claim["counters"] == {"costGuardChecks": 1, "attempts": 1, "responsesReceived": 1, "rateLimited": 1}
+    assert claim["rateLimit"]["consecutive429"] == 1
 
 
 @pytest.mark.parametrize("name, status, code", [
@@ -411,35 +274,32 @@ def test_throttled_row_doubles_the_wait(run):
     ("launch-400-invalid-parameter.json", 400, "InvalidParameter"),
     ("launch-404-not-found.json", 404, "NotAuthorizedOrNotFound"),
 ])
-def test_configuration_rows_stop_the_claimer(run, name, status, code):
-    res = respond(run, {}, name)
-    out = first_json(res)
-    assert out["outcome"] == "config"
+def test_configuration_rows_stop_the_claimer(sim, name, status, code):
+    result = respond(sim, hunting(), name)
+    [out] = messages(result)
     assert out["kind"] == "failure"
     assert out["title"] == f"A1 claim stopped: HTTP {status}"
     assert f"{code}:" in out["body"]
     assert f"Request id: EXAMPLE-REQUEST-ID-{status}" in out["body"]
-    assert res["staticData"]["stopped"] is True
-    assert res["staticData"]["metrics"]["counters"] == {"attempts": 1, "responsesReceived": 1, "configErrors": 1}
+    claim = claim_of(result)
+    assert claim["phase"] == "STOPPED_CONFIG"
+    assert claim["counters"] == {"costGuardChecks": 1, "attempts": 1, "responsesReceived": 1, "configErrors": 1}
 
 
-def test_other_status_counts_as_an_error_and_does_not_stop(run):
-    res = respond_raw(run, {}, 503, {"opc-request-id": "EXAMPLE-REQUEST-ID-503"}, {"code": "ServiceUnavailable", "message": "Try again."})
-    assert first_json(res)["outcome"] == "error"
-    assert "stopped" not in res["staticData"]
-    assert res["staticData"]["metrics"]["counters"] == {"attempts": 1, "responsesReceived": 1, "errors": 1}
+def test_other_status_is_ambiguous_and_does_not_stop(sim):
+    # Round 1 counted a 503 as an error and launched again; round 2 (R-AMBIGUOUS) treats it as a launch that may exist.
+    result = respond_raw(sim, hunting(), 503, {"opc-request-id": "EXAMPLE-REQUEST-ID-503"}, {"code": "ServiceUnavailable", "message": "Try again."})
+    assert not messages(result)
+    claim = claim_of(result)
+    assert claim["phase"] == "AMBIGUOUS"
+    assert claim["counters"] == {"costGuardChecks": 1, "attempts": 1, "responsesReceived": 1, "ambiguous": 1, "errors": 1}
 
 
 # ---- waits and jitter -------------------------------------------------------------------------
 
-@pytest.mark.parametrize("name", [
-    "launch-200-instance.json",
-    "launch-500-out-of-capacity.json",
-    "launch-401-not-authenticated.json",
-])
-def test_every_attempt_waits_at_least_60_seconds(run, name):
-    res = respond(run, {}, name)
-    assert res["staticData"]["nextAttemptAt"] - NOW == 60_000
+@pytest.mark.parametrize("name", ["launch-200-instance.json", "launch-500-out-of-capacity.json"])
+def test_every_attempt_waits_at_least_60_seconds(sim, name):
+    assert wait_of(respond(sim, hunting(), name)) == 60_000
 
 
 def test_jitter_is_between_zero_and_thirty_seconds(tmp_path):
@@ -450,140 +310,130 @@ def test_jitter_is_between_zero_and_thirty_seconds(tmp_path):
     assert res["result"] == [0, 15, 30]
 
 
-def test_429_doubles_from_60_seconds_and_caps_at_15_minutes(run):
-    static = {}
-    waits = []
-    for _ in range(6):
-        res = respond_raw(run, static, 429, {}, {"code": "TooManyRequests", "message": "Too many requests for the user"})
-        static = res["staticData"]
-        waits.append(static["nextAttemptAt"] - NOW)
+def throttled_ticks(sim, store, count, retry_after=None):
+    """`count` launches in a row that each get HTTP 429, every one as soon as the cooldown allows."""
+    headers = {"retry-after": retry_after} if retry_after else {}
+    waits, at = [], NOW
+    for _ in range(count):
+        result = sim([oci_step(post=[{"outcome": "throttle", "headers": headers}]), tick(at)], store=store)["results"][0]
+        waits.append(wait_of(result, at))
+        store, at = result["store"], claim_of(result)["cooldownUntil"]
+    return waits, store
+
+
+def test_429_doubles_from_60_seconds_and_caps_at_15_minutes(sim):
+    waits, _ = throttled_ticks(sim, hunting(), 6)
     assert waits == [60_000, 120_000, 240_000, 480_000, 900_000, 900_000]
 
 
-def test_429_reaching_the_cap_alerts_once_per_day(run):
-    static = {"metrics": {"consecutive429": 4, "counters": {}, "alerted": {}}}
-    first = respond_raw(run, static, 429, {}, {"code": "TooManyRequests", "message": "Too many requests for the user"})
-    assert first_json(first)["kind"] == "alert"
-    assert first["staticData"]["metrics"]["alerted"]["capReached"]
-    again = respond_raw(run, first["staticData"], 429, {}, {"code": "TooManyRequests", "message": "Too many requests for the user"})
-    assert first_json(again)["kind"] == ""
+def test_429_reaching_the_cap_alerts_once_per_day(sim):
+    store = hunting(rateLimit={"consecutive429": 4, "backoffLevel": 4, "non429Streak": 0, "currentWaitSeconds": 480})
+    first = sim([oci_step(post=[{"outcome": "throttle"}]), tick(NOW)], store=store)["results"][0]
+    assert [m["kind"] for m in messages(first)] == ["alert"]
+    assert claim_of(first)["alerted"]["longWait"]
+    again = sim([oci_step(post=[{"outcome": "throttle"}]), tick(NOW + 15 * MINUTE)], store=first["store"])["results"][0]
+    assert messages(again) == []
 
 
-def test_retry_after_is_honoured_even_above_15_minutes(run):
-    short = respond_raw(run, {}, 429, {"retry-after": "300"}, {"code": "TooManyRequests", "message": "Too many requests for the user"})
-    assert short["staticData"]["nextAttemptAt"] - NOW == 300_000
-    long = respond_raw(run, {}, 429, {"retry-after": "1200"}, {"code": "TooManyRequests", "message": "Too many requests for the user"})
-    assert long["staticData"]["nextAttemptAt"] - NOW == 1_200_000
+def test_retry_after_is_honoured_even_above_15_minutes(sim):
+    assert wait_of(respond_raw(sim, hunting(), 429, {"retry-after": "300"}, {"code": "TooManyRequests", "message": "Too many"})) == 300_000
+    assert wait_of(respond_raw(sim, hunting(), 429, {"retry-after": "1200"}, {"code": "TooManyRequests", "message": "Too many"})) == 1_200_000
 
 
-def test_alternating_500_429_preserves_backoff_protection(run):
-    static = respond_raw(run, {}, 429, {}, {"code": "TooManyRequests", "message": "Too many requests for the user"})["staticData"]
-    static = respond(run, static, "launch-500-out-of-capacity.json")["staticData"]
-    res = respond_raw(run, static, 429, {}, {"code": "TooManyRequests", "message": "Too many requests for the user"})
-    assert res["staticData"]["nextAttemptAt"] - NOW == 120_000
+def test_alternating_500_429_preserves_backoff_protection(sim):
+    first = respond_raw(sim, hunting(), 429, {}, {"code": "TooManyRequests", "message": "Too many"})
+    second = respond(sim, first["store"], "launch-500-out-of-capacity.json", at=NOW + 2 * MINUTE)
+    third = respond_raw(sim, second["store"], 429, {}, {"code": "TooManyRequests", "message": "Too many"}, at=NOW + 4 * MINUTE)
+    assert wait_of(third, NOW + 4 * MINUTE) == 120_000
 
 
 # ---- stop after success, due checks and counters ---------------------------------------------
 
-def test_due_only_once_the_wait_has_passed(run):
-    static = {"nextAttemptAt": NOW + 60_000}
-    assert run(node_code("Due for attempt?"), static=static, now=NOW + 59_999)["result"] == []
-    assert run(node_code("Due for attempt?"), static=static, now=NOW + 60_000)["result"] == [{"json": {"due": True}}]
+def test_due_only_once_the_wait_has_passed(sim):
+    out = sim([tick(NOW + 59_999), tick(NOW + 60_000)], store=hunting(cooldownUntil=NOW + 60_000))
+    assert out["results"][0]["requests"] == []
+    assert out["results"][1]["requests"]
 
 
-def test_an_attempt_holds_the_claimer_while_it_runs(run):
-    res = run(node_code("Due for attempt?"), static={}, now=NOW)
-    assert res["staticData"]["nextAttemptAt"] - NOW == 15 * 60_000
-    assert run(node_code("Due for attempt?"), static=res["staticData"], now=NOW + 60_000)["result"] == []
+def test_a_claim_stops_the_claimer(sim):
+    store = hunting()
+    store["claim"].update(phase="CLAIMED", instanceId="ocid1.instance.oc1..example")
+    out = sim([tick(NOW + DAY)], store=store)
+    assert out["results"][0]["requests"] == []
 
 
-def test_a_claim_stops_the_claimer(run):
-    static = respond(run, {}, "launch-200-instance.json")["staticData"]
-    static = run(node_code("Cost guard"), static=static, routes={LIST_INSTANCES: page([a1(4, 24, state="RUNNING")])})["staticData"]
-    later = NOW + 24 * 60 * 60_000
-    assert run(node_code("Due for attempt?"), static=static, now=later)["result"] == []
+def test_a_configuration_error_stops_the_claimer(sim):
+    stopped = respond(sim, hunting(), "launch-401-not-authenticated.json")
+    out = sim([tick(NOW + DAY)], store=stopped["store"])
+    assert out["results"][0]["requests"] == []
 
 
-def test_a_configuration_error_stops_the_claimer(run):
-    static = run(node_code("Due for attempt?"), static={})["staticData"]
-    static = respond(run, static, "launch-401-not-authenticated.json")["staticData"]
-    assert run(node_code("Due for attempt?"), static=static, now=NOW + 24 * 60 * 60_000)["result"] == []
+def test_changed_settings_do_not_start_a_stopped_claimer(sim):
+    # Round 1 lifted a stop when the settings changed; round 2 stops stay until a manual clear or a new HUNTER_CLAIM_ID.
+    stopped = respond(sim, hunting(), "launch-401-not-authenticated.json")
+    out = sim([tick(NOW + DAY, env={"HUNTER_OCI_A1_OCPUS": "2"})], store=stopped["store"])
+    assert out["results"][0]["requests"] == []
+    assert claim_of(out["results"][0])["phase"] == "STOPPED_CONFIG"
 
 
-def test_changed_settings_start_a_stopped_claimer_again(run):
-    static = run(node_code("Due for attempt?"), static={})["staticData"]
-    static = respond(run, static, "launch-401-not-authenticated.json")["staticData"]
-    later = NOW + 24 * 60 * 60_000
-    res = run(node_code("Due for attempt?"), static=static, now=later, env={"HUNTER_OCI_A1_OCPUS": "2"})
-    assert res["result"] == [{"json": {"due": True}}]
-    assert "stopped" not in res["staticData"]
+def test_a_stop_is_lifted_by_the_manual_clear(sim):
+    stopped = respond(sim, hunting(), "launch-401-not-authenticated.json")
+    cleared = json.loads(json.dumps(stopped["store"]))
+    cleared["claim"]["phase"] = "HUNTING"
+    out = sim([edit(cleared), tick(NOW + DAY)], store=stopped["store"])
+    assert posts(out)
 
 
-def test_a_stop_from_before_settings_were_tracked_is_lifted_once(run):
-    res = run(node_code("Due for attempt?"), static={"stopped": True})
-    assert res["result"] == [{"json": {"due": True}}]
+def test_a_stop_from_round_1_static_data_needs_the_manual_clear(sim):
+    # Round 1 lifted an old stop by itself; round 2 sees round-1 state and stops UNCERTAIN (no claim id in it).
+    out = sim([tick(NOW), tick(NOW + DAY)], store={"stopped": True})
+    assert claim_of(out["results"][-1])["phase"] == "UNCERTAIN"
+    assert not posts(out)
 
 
-def test_a_stop_recorded_under_older_claimer_code_is_lifted_once(run):
-    # The settings key older code saved: the setting values alone, with no code tag in front.
-    names = ["HUNTER_OCI_API_BASE", "HUNTER_OCI_TENANCY_OCID", "HUNTER_OCI_USER_OCID", "HUNTER_OCI_KEY_FINGERPRINT",
-             "HUNTER_OCI_COMPARTMENT_OCID", "HUNTER_OCI_AVAILABILITY_DOMAIN", "HUNTER_OCI_SUBNET_OCID", "HUNTER_OCI_IMAGE_OCID",
-             "HUNTER_OCI_SSH_PUBLIC_KEY", "HUNTER_OCI_A1_OCPUS", "HUNTER_OCI_A1_MEMORY_GB"]
-    old = {"stopped": True, "config": "|".join(ENV.get(name, "") for name in names)}
-    res = run(node_code("Due for attempt?"), static=old, now=NOW + 24 * 60 * 60_000)
-    assert res["result"] == [{"json": {"due": True}}]
-    assert "stopped" not in res["staticData"]
-    again = run(node_code("Due for attempt?"), static={**res["staticData"], "stopped": True}, now=NOW + 48 * 60 * 60_000)
-    assert again["result"] == []  # lifted once, not on every run
+def test_a_claim_is_never_lifted_by_changed_settings(sim):
+    store = hunting()
+    store["claim"].update(phase="CLAIMED")
+    out = sim([tick(NOW + MINUTE, env={"HUNTER_OCI_A1_OCPUS": "2"})], store=store)
+    assert out["results"][0]["requests"] == []
+    assert claim_of(out["results"][0])["phase"] == "CLAIMED"
 
 
-def test_a_claim_is_never_lifted_by_changed_settings(run):
-    static = respond(run, {"config": "old"}, "launch-200-instance.json")["staticData"]
-    static = run(node_code("Cost guard"), static=static, routes={LIST_INSTANCES: page([a1(4, 24, state="RUNNING")])})["staticData"]
-    res = run(node_code("Due for attempt?"), static=static, now=NOW + 60_000, env={"HUNTER_OCI_A1_OCPUS": "2"})
-    assert res["result"] == []
+def test_the_requested_size_comes_from_the_environment(sim):
+    out = sim([oci_step(post=[{"outcome": "capacity"}]), tick(NOW)], store=hunting(), env={"HUNTER_OCI_A1_OCPUS": "2", "HUNTER_OCI_A1_MEMORY_GB": "12"})
+    assert json.loads(posts(out)[0]["body"])["shapeConfig"] == {"ocpus": 2, "memoryInGBs": 12}
 
 
-def test_the_requested_size_comes_from_the_environment(run):
-    res = run(node_code("Cost guard"), routes=guard_routes(), env={"HUNTER_OCI_A1_OCPUS": "2", "HUNTER_OCI_A1_MEMORY_GB": "12"})
-    request = first_json(res)["request"]
-    assert (request["ocpus"], request["memoryInGBs"]) == (2, 12)
+def test_out_of_capacity_keeps_the_claimer_due(sim):
+    result = respond(sim, hunting(), "launch-500-out-of-capacity.json")
+    out = sim([tick(NOW + 60_000)], store=result["store"])
+    assert posts(out)
 
 
-def test_out_of_capacity_keeps_the_claimer_due(run):
-    static = respond(run, {}, "launch-500-out-of-capacity.json")["staticData"]
-    assert run(node_code("Due for attempt?"), static=static, now=NOW + 60_000)["result"] == [{"json": {"due": True}}]
-
-
-def test_counters_count_each_outcome_across_attempts(run):
-    static = {}
-    for name in ["launch-500-out-of-capacity.json", "launch-429-throttled.json", "launch-500-out-of-capacity.json"]:
-        static = respond(run, static, name)["staticData"]
-    static = respond_raw(run, static, 503, {}, {"code": "ServiceUnavailable", "message": "Try again."})["staticData"]
-    static = respond(run, static, "launch-200-instance.json")["staticData"]
-    assert static["metrics"]["counters"] == {
-        "attempts": 5, "responsesReceived": 5, "outOfCapacity": 2, "rateLimited": 1, "errors": 1, "acceptedLaunches": 1,
+def test_counters_count_each_outcome_across_attempts(sim):
+    # Round 1 also sent a 503 here; it is now ambiguous and ends the launches, so it is left out.
+    store, at = hunting(), NOW
+    for name in ["launch-500-out-of-capacity.json", "launch-429-throttled.json", "launch-500-out-of-capacity.json", "launch-200-instance.json"]:
+        result = respond(sim, store, name, at=at)
+        store, at = result["store"], claim_of(result)["cooldownUntil"]
+    assert store["claim"]["counters"] == {
+        "costGuardChecks": 4, "attempts": 4, "responsesReceived": 4, "outOfCapacity": 2, "rateLimited": 1, "acceptedLaunches": 1,
     }
 
 
-def test_shape_summary_reports_and_resets_the_counters(run):
-    static = {
-        "claimed": {"id": "ocid1.instance.oc1..example"},
-        "metrics": {
-            "day": "2026-10-23",
-            "counters": {"attempts": 5, "outOfCapacity": 2, "rateLimited": 1, "errors": 1, "success": 1},
-            "alerted": {"capReached": "2026-10-23"},
-        },
-    }
-    res = run(node_code("Shape summary"), static=static)
-    out = first_json(res)
-    assert out["kind"] == "summary"
-    assert out["title"] == "Claimer summary (2026-10-23)"
-    assert out["body"] == "Claimer · 5 attempts · 2 out of capacity · 1 rate limited · 1 errors · 0 cost guard refusals · claimed"
-    metrics = res["staticData"]["metrics"]
-    assert metrics["counters"] == {}
-    assert metrics["alerted"] == {"capReached": "2026-10-23"}
-    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", metrics["day"])
+def test_shape_summary_reports_and_resets_the_counters(sim):
+    store = hunting(summaryDay="2026-10-23", counters={"attempts": 5, "outOfCapacity": 2, "rateLimited": 1, "errors": 1, "success": 1},
+                    alerted={"longWait": "2026-10-23"})
+    store["claim"].update(phase="CLAIMED")
+    out = sim([tick(NOW)], store=store)
+    [summary] = messages(out["results"][0])
+    assert summary["kind"] == "summary"
+    assert summary["title"] == "Claimer summary (2026-10-23)"
+    assert summary["body"] == "Claimer · 5 attempts · 2 out of capacity · 1 rate limited · 1 errors · 0 cost guard refusals · claimed"
+    claim = claim_of(out["results"][0])
+    assert claim["counters"] == {}
+    assert claim["alerted"] == {"longWait": "2026-10-23"}
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", claim["summaryDay"])
 
 
 def test_code_nodes_do_not_use_the_url_global():
