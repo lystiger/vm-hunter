@@ -1,0 +1,4 @@
+executions by status: [('new', 9), ('success', 6)]
+counter: 6  log entries: 6
+seen sequence: [0, 1, 2, 3, 4, 5]
+duplicate seen values (lost updates): 0  overlapping logged runs: 0

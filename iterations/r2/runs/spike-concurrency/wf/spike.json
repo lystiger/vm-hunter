@@ -1,0 +1,13 @@
+{
+  "id": "spikeOverlap01",
+  "name": "spike-overlap",
+  "active": false,
+  "settings": {"executionOrder": "v1"},
+  "nodes": [
+    {"id": "a1", "name": "Tick", "type": "n8n-nodes-base.scheduleTrigger", "typeVersion": 1.2, "position": [0,0],
+     "parameters": {"rule": {"interval": [{"field": "seconds", "secondsInterval": 5}]}}},
+    {"id": "a2", "name": "RMW", "type": "n8n-nodes-base.code", "typeVersion": 2, "position": [200,0],
+     "parameters": {"jsCode": "const d = $getWorkflowStaticData('global');\nconst seen = d.counter ?? 0;\nconst start = Date.now();\nawait new Promise((r) => setTimeout(r, 12000));\nd.counter = seen + 1;\nd.log = (d.log ?? []).concat([{ seen, start, end: Date.now() }]);\nreturn [{ json: { seen } }];"}}
+  ],
+  "connections": {"Tick": {"main": [[{"node": "RMW", "type": "main", "index": 0}]]}}
+}
