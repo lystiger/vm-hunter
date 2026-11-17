@@ -159,3 +159,14 @@ isolation is not enforced (DEV runs with bypass permissions), so it is recorded 
 - Node harness that runs the Code nodes against a mock OCI with retry-token semantics and a staticData store that mimics F5 (snapshot at start, whole overwrite at end).
 - TEST: hidden tests + local n8n 1.123.87 with `N8N_CONCURRENCY_PRODUCTION_LIMIT=1` against a mock OCI container on an isolated Docker network.
 - No real OCI, Discord or feed calls anywhere.
+
+## 9. Round 4 amendments (2026-11-18, after TEST round 1 FAIL)
+
+Lystiger's decisions R22–R27 (brief). These override the sections above where they conflict.
+
+- **State machine (R22):** VERIFYING → tagged instance TERMINATED, FAILED or STOPPED → **UNCERTAIN** (was: alert and back to HUNTING). The diagram's left-hand arrow to HUNTING is withdrawn; it contradicted S1.
+- **AC6 scope (R23):** the cost guard sums OCPU, memory and storage across every compartment in the tenancy subtree and every availability domain. Any failed or partial list (compartments, ADs, instances, boot volumes, volumes) → no POST.
+- **AC12 (R24):** Discord bodies, staticData and Code-node outputs carry only HTTP status, OCI `code` matching `^[A-Za-z]+$`, and `opc-request-id`. Provider message text is never stored or sent.
+- **AC19 (R25):** `bodyHash` is stored when `seq` is issued. If the current body hash differs from it and no response for that `seq` was recorded, the claimer enters UNCERTAIN and sends nothing.
+- **R-TTL kept (R26):** holdout S3's stricter expectation is a recorded disagreement, not a criterion.
+- **S2 (R27):** TEST injects an n8n DB write failure at the Wait step.
