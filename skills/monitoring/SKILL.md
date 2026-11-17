@@ -22,7 +22,9 @@ its own, in `$getWorkflowStaticData('global').metrics`:
 ```
 
 **Daily rollover:** on the first run at or after 09:00 local time whose `day` is older than today,
-send a `summary` message with yesterday's counters, then reset them. Keep that logic in one small Code
+send a `summary` message with yesterday's counters, then reset them. The claimer differs: it has a single
+trigger, so its minute tick sends the summary on the first run of a new local date (its counters live in
+`claim.counters`, `claim.summaryDay`). Keep that logic in one small Code
 node per workflow, and write the date math so a test can pass "now" in.
 
 Static data persists only for production runs; tests pass the metrics object in and check the result.

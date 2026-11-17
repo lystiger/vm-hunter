@@ -72,10 +72,14 @@ algorithm="rsa-sha256",headers="...",signature="<base64>"`).
 
 | Response | Meaning | Action |
 |---|---|---|
-| 200 with an instance | Claimed | Notify `claim`, stop claiming (record success in static data) |
-| 500 `InternalError`, message contains "Out of host capacity" | Normal | Wait and retry |
-| 429 `TooManyRequests` | Too fast | Double the wait, up to 15 minutes |
-| 400/401/404 | Configuration problem | Notify `failure`, stop: retrying cannot fix it |
+| 200 with an instance id | Accepted, not yet claimed | `VERIFYING`: notify `claim` only once the instance tagged with the claim is `RUNNING` at the requested size |
+| 500 `InternalError`, message contains "Out of host capacity" | Normal | New retry token, wait and retry |
+| 429 `TooManyRequests` | Too fast | New retry token, double the wait up to 15 minutes; honour `Retry-After` up to 24 hours |
+| 400/401/403/404 | Configuration problem | Notify `failure`, stop (`STOPPED_CONFIG`): retrying cannot fix it |
+| Anything else: no answer, other 5xx, 409, 2xx without an id | Ambiguous: an instance may exist | `AMBIGUOUS`: never POST again; look for the claim tag for 30 minutes, then `UNCERTAIN` |
+
+The claimer's state machine, retry token (`opc-retry-token = sha256(claimId:seq)`) and `freeformTags.vmhunter-claim`
+are specified in `iterations/r2/PRETEST.md` section 4. Only an instance carrying the claim's tag is ever its own.
 
 Wait at least 60 seconds plus up to 30 seconds of random jitter between attempts.
 

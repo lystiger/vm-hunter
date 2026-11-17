@@ -172,11 +172,14 @@ n8n does not read `.env.example`. Every variable a workflow needs must be in `~/
    ```
    N8N_DIAGNOSTICS_ENABLED=false
    N8N_SECURE_COOKIE=false
+   N8N_CONCURRENCY_PRODUCTION_LIMIT=1
    GENERIC_TIMEZONE=<your-IANA-zone>
    TZ=<your-IANA-zone>
    ```
 
    Use the same IANA zone for both `GENERIC_TIMEZONE` and `TZ`, for example `Europe/Berlin`. The daily counters roll over in this zone.
+
+   `N8N_CONCURRENCY_PRODUCTION_LIMIT=1` makes n8n run one automatic execution at a time and queue the rest. The claimer needs it: two runs at once would both read the same saved state, and the second to finish would overwrite the first. **Claim Oracle A1** checks the value and stops with a Discord alert if it is not `1`.
 
    `N8N_SECURE_COOKIE=false` is safe only because the port is bound to `127.0.0.1` and you reach it through the SSH tunnel. Do not use this setting if you open the port any other way.
 
@@ -420,16 +423,24 @@ Your tenancy may allow less than the Free Tier maximum. The owner's Free Tier te
 
    If the limit you see is different, use that number instead.
 
-3. Apply the change with a force-recreate (see step 7):
+3. Choose a name for this claim and add it to `~/n8n/hunter.env`, for example:
+
+   ```
+   HUNTER_CLAIM_ID=a1-2026-11
+   ```
+
+   The name is not secret. The claimer tags the instance it launches with `vmhunter-claim=<name>` and recognises its instance only by that tag. It launches at most one instance per name. Keep the name while the claimer runs; a new name starts a new claim (step 16).
+
+4. Apply the changes with a force-recreate (see step 7):
 
    ```bash
    cd ~/n8n
    docker compose up -d --force-recreate
    ```
 
-   A stopped claimer starts again by itself once its settings change.
+   A claimer that already stopped does not start again by itself. Clear the stop by hand (step 16).
 
-   **Pass:** `oci limits resource-availability get` shows the limit, and `hunter.env` holds the same two numbers.
+   **Pass:** `oci limits resource-availability get` shows the limit, and `hunter.env` holds the same two numbers and `HUNTER_CLAIM_ID`.
 
 ---
 
@@ -444,16 +455,19 @@ Your tenancy may allow less than the Free Tier maximum. The owner's Free Tier te
 What to expect:
 
 - **Watch offers** first runs about 6 hours after activation. Its first run posts nothing.
-- **Claim Oracle A1** tries again at least 60 seconds after each attempt, plus a random delay of up to 30 seconds.
-- **Watch offers** and **Claim Oracle A1** each post a **summary at 09:00 local time**. A missing summary means n8n or the VM is down.
+- **Claim Oracle A1** stores its claim on its first run and launches from the next one. It tries again at least 60 seconds after each attempt, plus a random delay of up to 30 seconds.
+- **Watch offers** posts a **summary at 09:00 local time**. **Claim Oracle A1** posts its summary for the day just after midnight local time. A missing summary means n8n or the VM is down.
+- A claim is reported only when the tagged instance is **RUNNING** with the size you asked for. An HTTP 200 from Oracle alone is not a claim.
+
+> **Warning:** never click **Execute** on **Claim Oracle A1**. A manual run does nothing (it never launches and its state is not saved), so it tells you nothing.
 
 To confirm that **Claim Oracle A1** works:
 
-1. Open **Executions** and choose a run where the **Read response** step ran.
-2. Open the **Logs** panel and click **Read response**.
-3. If the outcome is `capacity`, the claimer is working. It means Oracle has no free A1 capacity right now, and it will try again.
+1. Open **Executions** and choose a run where the **Launch instance** step ran.
+2. Open the **Logs** panel and click **Apply**. Its first item shows `phase` and `events`.
+3. If `events` is `["precheck-clear", "rejected"]` and `phase` is `HUNTING`, the claimer is working. Oracle has no free A1 capacity right now (or asked it to slow down), and it will try again.
 
-**Pass:** both workflows show **Active**, and a run shows `capacity` in Read response.
+**Pass:** both workflows show **Active**, and a run shows `phase: HUNTING` with `events: ["precheck-clear", "rejected"]` in Apply.
 
 ---
 
@@ -477,6 +491,8 @@ When the repository changes, run these commands on the VM.
 
 3. Check that the workflows are still active. Activate any that are not.
 
+   An import of the repository files keeps the claimer's saved state (its claim, cooldown and counters), because those files carry no `staticData`. The checks fail any workflow file that does.
+
    **Pass:** **Watch offers** and **Claim Oracle A1** show **Active**.
 
 ---
@@ -489,11 +505,80 @@ When the repository changes, run these commands on the VM.
 | `URL parameter must be a string, got undefined` in Fetch free-for-dev | `HUNTER_FREE_FOR_DEV_URL` or the LowEndBox feed URL is missing from `hunter.env`. | Add the missing URL (step 5), then run `docker compose up -d --force-recreate`. |
 | A message says a variable is missing (the name is in the message) | `hunter.env` has no value for that variable. | Add the name to `hunter.env`, then run `docker compose up -d --force-recreate`. Use the check loop in step 5 to find all missing names. |
 | You changed `hunter.env` but nothing changed | `docker compose restart` does not reload `env_file`. | Run `docker compose up -d --force-recreate`. |
-| `A1 claim stopped: HTTP 401` | The key, the fingerprint or the OCID is wrong. | Check `HUNTER_OCI_KEY_FINGERPRINT`, `HUNTER_OCI_USER_OCID` and `HUNTER_OCI_TENANCY_OCID`, and that the public key in the console matches `~/oci-api-key.pem`. |
-| `Cost guard refused` | Your account already uses A1 or storage, and the guard counts it. | Look at the existing instances and volumes in the console. The claimer starts again by itself once its settings change. |
-| `HTTP 400 LimitExceeded` | The requested size is above your tenancy's A1 limit. | Set `HUNTER_OCI_A1_OCPUS` and `HUNTER_OCI_A1_MEMORY_GB` to the limit from step 12, then force-recreate. |
+| `A1 claim stopped: HTTP 401` | The key, the fingerprint or the OCID is wrong. | Check `HUNTER_OCI_KEY_FINGERPRINT`, `HUNTER_OCI_USER_OCID` and `HUNTER_OCI_TENANCY_OCID`, and that the public key in the console matches `~/oci-api-key.pem`. Then clear the stop (step 16). |
+| `Cost guard refused` | Your account already uses A1 or storage, and the guard counts it. | Look at the existing instances and volumes in the console. Free what you do not need, then clear the stop (step 16). |
+| `HTTP 400 LimitExceeded` | The requested size is above your tenancy's A1 limit. | Set `HUNTER_OCI_A1_OCPUS` and `HUNTER_OCI_A1_MEMORY_GB` to the limit from step 12, force-recreate, then clear the stop (step 16). |
+| `A1 claimer stopped: configuration` with `N8N_CONCURRENCY_PRODUCTION_LIMIT is not 1` | n8n may run two claimer executions at once. | Add `N8N_CONCURRENCY_PRODUCTION_LIMIT=1` to `hunter.env` (step 5), force-recreate, then clear the stop (step 16). |
+| `A1 claimer stopped: configuration` with `HUNTER_CLAIM_ID is not set` | The claim has no name. | Add `HUNTER_CLAIM_ID` to `hunter.env` (step 12) and force-recreate. A new name starts the claimer by itself. |
+| `A1 claimer is UNCERTAIN and has stopped` | The claimer cannot prove it is safe to launch again: a launch answer was lost, or a launched instance did not come up as asked. | Read the reason in the message, check the console, then follow step 16. |
 | `Please resolve outstanding issues before you activate it` | A test workflow has an unresolved execution issue. | Click **Clear execution**, save, then activate. |
 | A workflow is inactive after an import | Imports can leave workflows inactive. | Open the workflow and set it to **Active** again. |
 | Outcome `capacity` in Read response | Oracle has no free A1 capacity right now. | This is normal. The claimer is working and will try again. |
 | No Watch offers post after the first run | The first run posts nothing by design. | Wait for the second run. |
-| No summary at 09:00 local time | n8n or the VM is down. | Check that the VM is on and `docker compose ps` in `~/n8n` shows the container running. After a reboot, check `systemctl is-enabled docker`. |
+| No summary at 09:00 local time (Watch offers) or after midnight (Claim Oracle A1) | n8n or the VM is down. | Check that the VM is on and `docker compose ps` in `~/n8n` shows the container running. After a reboot, check `systemctl is-enabled docker`. |
+
+---
+
+## 16. Stops and UNCERTAIN: clear by hand, or start a new claim
+
+The claimer keeps its state in the workflow's static data, under `claim`. Its `phase` is one of these:
+
+| Phase | Meaning | What happens next |
+|---|---|---|
+| `HUNTING` | No instance for this claim exists. | Each attempt lists everything first, then launches if the cost guard allows it. |
+| `AMBIGUOUS` | Oracle's answer to a launch was lost or unclear (timeout, HTTP 5xx, 409). | It never launches again for this claim. It looks for an instance tagged with the claim for 30 minutes. If one appears it goes to `VERIFYING`, otherwise to `UNCERTAIN`. |
+| `VERIFYING` | An instance tagged with the claim exists. | It waits up to 30 minutes for `RUNNING` with the size you asked for. Then it reports the claim. A mismatch or no `RUNNING` in time goes to `UNCERTAIN`. |
+| `CLAIMED` | The claim is done. | Nothing more. A new `HUNTER_CLAIM_ID` starts a new claim. |
+| `UNCERTAIN` | Safety cannot be proven. | Stopped. Only you can clear it. |
+| `STOPPED_CONFIG` | A setting is wrong, or Oracle answered 400, 401, 403 or 404. | Stopped. Only you can clear it, or a new `HUNTER_CLAIM_ID` starts a new claim. |
+| `STOPPED_COST` | The cost guard refused: the launch would pass the Always Free limits, or it could not count everything. | Stopped. Only you can clear it, or a new `HUNTER_CLAIM_ID` starts a new claim. |
+
+Each stop sends one Discord message with the reason. Nothing clears `UNCERTAIN` by itself: not time, not a restart, not a settings change, not a new claim name.
+
+### Clear a stop by hand
+
+Do this only after you have read the reason and checked the Oracle console (**Compute > Instances**, filter by the tag `vmhunter-claim`). If an instance with the claim's tag exists that you do not want, terminate it first. If one exists that you do want, clearing is still safe: the claimer finds it by its tag and verifies it instead of launching.
+
+1. Stop n8n, so no execution can overwrite the state while you edit it:
+
+   ```bash
+   cd ~/n8n
+   docker compose stop n8n
+   ```
+
+2. Export the claimer with its static data and copy it out of the container:
+
+   ```bash
+   docker compose run --rm n8n export:workflow --id=claimOracleA1 --pretty --output=/home/node/.n8n/claim-state.json
+   docker compose cp n8n:/home/node/.n8n/claim-state.json ./claim-state.json
+   ```
+
+3. Open `./claim-state.json` in an editor (for example `nano claim-state.json`). Under `"staticData"`, `"global"`, `"claim"`, read `"uncertain"` or `"stop"`: they hold the reason. Change the phase line to exactly:
+
+   ```
+   "phase": "HUNTING",
+   ```
+
+   Change nothing else. Save the file.
+
+4. Copy the file back, import it, activate the claimer and start n8n:
+
+   ```bash
+   docker compose cp ./claim-state.json n8n:/home/node/.n8n/claim-state.json
+   docker compose run --rm n8n import:workflow --input=/home/node/.n8n/claim-state.json
+   docker compose run --rm n8n update:workflow --id=claimOracleA1 --active=true
+   docker compose up -d
+   rm ./claim-state.json
+   ```
+
+   The import deactivates the workflow; the `update:workflow` line activates it again.
+
+   **Pass:** in the editor, **Claim Oracle A1** shows **Active**, and within a few minutes a run's **Apply** output shows `phase: HUNTING` or `VERIFYING`.
+
+After a clear, the claimer lists everything first. If the reason comes back (for example, two instances still carry the tag), it stops again with the same message: fix the cause in the console first.
+
+### Start a new claim
+
+Set a new name in `~/n8n/hunter.env`, for example `HUNTER_CLAIM_ID=a1-2026-12`, then `docker compose up -d --force-recreate`. The claimer starts a new claim from `HUNTING`, `CLAIMED`, `STOPPED_CONFIG` or `STOPPED_COST`. It refuses while a launch is in flight (`AMBIGUOUS` or `VERIFYING`): a changed name then goes to `UNCERTAIN`. A new name never clears `UNCERTAIN`; clear it by hand first.
+
+The cost guard still counts every instance and volume, including the instance of an earlier claim, so a new claim cannot take you over the Always Free limits.
